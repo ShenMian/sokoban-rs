@@ -4,8 +4,14 @@ use std::{
     str::FromStr,
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use soukoban::prelude::*;
+
+#[derive(Clone, Copy)]
+pub enum BestMetric {
+    Move,
+    Push,
+}
 
 pub struct Database {
     connection: Connection,
@@ -20,7 +26,7 @@ impl Database {
     }
 
     /// Creates a new Database instance with an in-memory connection.
-    #[expect(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code))]
     pub fn from_memory() -> Self {
         Self {
             connection: Connection::open_in_memory().expect("failed to open database"),
@@ -63,11 +69,11 @@ impl Database {
 
     /// Imports multiple levels into the database.
     pub fn import_levels(&self, levels: &[Level]) {
-        self.connection.execute("BEGIN TRANSACTION", []).unwrap();
+        let transaction = self.connection.unchecked_transaction().unwrap();
         for level in levels {
             self.import_level(level);
         }
-        self.connection.execute("COMMIT", []).unwrap();
+        transaction.commit().unwrap();
     }
 
     /// Imports a single level into the database.
@@ -85,35 +91,31 @@ impl Database {
 
     /// Returns the level ID by the provided level.
     pub fn get_level_id(&self, level: &Level) -> Option<u64> {
-        let hash = Database::normalized_hash(level);
-        self.connection
-            .query_row("SELECT id FROM tb_level WHERE hash = ?", [hash], |row| {
-                row.get(0)
-            })
-            .ok()
-            .map(|id: i64| id as u64)
+        let hash = Self::normalized_hash(level);
+        self.query_optional("SELECT id FROM tb_level WHERE hash = ?", [hash], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map(|id| id as u64)
     }
 
     /// Returns a level based by ID.
     pub fn get_level_by_id(&self, id: u64) -> Option<Level> {
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT map, width, height, title, author, comments FROM tb_level WHERE id = ?",
-            )
+            .prepare("SELECT map, title, author, comments FROM tb_level WHERE id = ?")
             .unwrap();
         let mut rows = statement.query([id as i64]).unwrap();
         let row = rows.next().unwrap()?;
 
         let map = row.get::<_, String>(0).unwrap();
         let mut metadata = String::new();
-        if let Ok(title) = row.get::<_, String>(3) {
+        if let Ok(title) = row.get::<_, String>(1) {
             metadata.push_str(&format!("title: {title}\n"));
         }
-        if let Ok(author) = row.get::<_, String>(4) {
+        if let Ok(author) = row.get::<_, String>(2) {
             metadata.push_str(&format!("author: {author}\n"));
         }
-        if let Ok(comments) = row.get::<_, String>(5) {
+        if let Ok(comments) = row.get::<_, String>(3) {
             metadata.push_str(&format!("comment:\n{comments}\ncomment-end:\n"));
         }
         let level = Level::from_str(&(map + &metadata)).unwrap();
@@ -122,85 +124,77 @@ impl Database {
 
     /// Returns the ID of the next unsolved level after the provided ID.
     pub fn next_unsolved_level_id(&self, id: u64) -> Option<u64> {
-        let mut statement = self.connection.prepare(
+        self.query_optional(
             "SELECT id FROM tb_level WHERE id > ? AND id NOT IN (SELECT DISTINCT level_id FROM tb_snapshot) ORDER BY id ASC LIMIT 1",
-        ).unwrap();
-        let mut rows = statement.query([id as i64]).unwrap();
-
-        let row = rows.next().unwrap()?;
-        Some(row.get::<_, i64>(0).unwrap() as u64)
+            [id as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|id| id as u64)
     }
 
     /// Returns the ID of the previous unsolved level before the provided ID.
     pub fn previous_unsolved_level_id(&self, id: u64) -> Option<u64> {
-        let mut statement = self.connection.prepare(
+        self.query_optional(
             "SELECT id FROM tb_level WHERE id < ? AND id NOT IN (SELECT DISTINCT level_id FROM tb_snapshot) ORDER BY id DESC LIMIT 1",
-        ).unwrap();
-        let mut rows = statement.query([id as i64]).unwrap();
-
-        let row = rows.next().unwrap()?;
-        Some(row.get::<_, i64>(0).unwrap() as u64)
+            [id as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|id| id as u64)
     }
 
-    pub fn best_move_solution(&self, level_id: u64) -> Option<Actions> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT actions FROM tb_snapshot WHERE level_id = ? AND best_move = 1")
-            .unwrap();
-        let mut rows = statement.query([level_id as i64]).unwrap();
-        let row = rows.next().unwrap()?;
-        let best_move: String = row.get(0).unwrap();
-        Some(Actions::from_str(&best_move).unwrap())
-    }
-
-    pub fn best_push_solution(&self, level_id: u64) -> Option<Actions> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT actions FROM tb_snapshot WHERE level_id = ? AND best_push = 1")
-            .unwrap();
-        let mut rows = statement.query([level_id as i64]).unwrap();
-        let row = rows.next().unwrap()?;
-        let best_push: String = row.get(0).unwrap();
-        Some(Actions::from_str(&best_push).unwrap())
+    /// Returns the best solution for the given metric.
+    pub fn best_solution(&self, level_id: u64, metric: BestMetric) -> Option<Actions> {
+        const MOVE_SQL: &str =
+            "SELECT actions FROM tb_snapshot WHERE level_id = ? AND best_move = 1";
+        const PUSH_SQL: &str =
+            "SELECT actions FROM tb_snapshot WHERE level_id = ? AND best_push = 1";
+        let sql = match metric {
+            BestMetric::Move => MOVE_SQL,
+            BestMetric::Push => PUSH_SQL,
+        };
+        self.query_optional(sql, [level_id as i64], |row| row.get::<_, String>(0))
+            .map(|lurd| Actions::from_str(&lurd).unwrap())
     }
 
     pub fn update_solution(&self, level_id: u64, solution: &Actions) {
+        self.update_best(level_id, solution, BestMetric::Move);
+        self.update_best(level_id, solution, BestMetric::Push);
+    }
+
+    fn update_best(&self, level_id: u64, solution: &Actions, metric: BestMetric) {
+        const UPDATE_MOVE: &str =
+            "UPDATE tb_snapshot SET actions = ? WHERE level_id = ? AND best_move = 1";
+        const UPDATE_PUSH: &str =
+            "UPDATE tb_snapshot SET actions = ? WHERE level_id = ? AND best_push = 1";
+        const INSERT_MOVE: &str =
+            "INSERT INTO tb_snapshot (level_id, actions, best_move) VALUES (?, ?, 1)";
+        const INSERT_PUSH: &str =
+            "INSERT INTO tb_snapshot (level_id, actions, best_push) VALUES (?, ?, 1)";
+
+        let (value, update_sql, insert_sql) = match metric {
+            BestMetric::Move => (solution.moves(), UPDATE_MOVE, INSERT_MOVE),
+            BestMetric::Push => (solution.shifts(), UPDATE_PUSH, INSERT_PUSH),
+        };
+        let best_value = self
+            .best_solution(level_id, metric)
+            .map(|best| match metric {
+                BestMetric::Move => best.moves(),
+                BestMetric::Push => best.shifts(),
+            });
         let lurd = solution.to_string();
 
-        if let Some(best_move_solution) = self.best_move_solution(level_id) {
-            if solution.moves() < best_move_solution.moves() {
+        match best_value {
+            Some(best_value) if value < best_value => {
                 self.connection
-                    .execute(
-                        "UPDATE tb_snapshot SET actions = ? WHERE level_id = ? AND best_move = 1",
-                        (lurd.clone(), level_id as i64),
-                    )
+                    .execute(update_sql, (lurd, level_id as i64))
                     .unwrap();
             }
-        } else {
-            self.connection
-                .execute(
-                    "INSERT INTO tb_snapshot (level_id, actions, best_move) VALUES (?, ?, 1)",
-                    (level_id as i64, lurd.clone()),
-                )
-                .unwrap();
-        }
-
-        if let Some(best_push_solution) = self.best_push_solution(level_id) {
-            if solution.shifts() < best_push_solution.shifts() {
+            None => {
                 self.connection
-                    .execute(
-                        "UPDATE tb_snapshot SET actions = ? WHERE level_id = ? AND best_push = 1",
-                        (lurd.clone(), level_id as i64),
-                    )
+                    .execute(insert_sql, (level_id as i64, lurd))
                     .unwrap();
             }
-        } else {
-            self.connection
-                .execute(
-                    "INSERT INTO tb_snapshot (level_id, actions, best_push) VALUES (?, ?, 1)",
-                    (level_id as i64, lurd.clone()),
-                )
-                .unwrap();
+            _ => {}
         }
     }
 
@@ -226,6 +220,19 @@ impl Database {
             .map(|id| id as u64)
     }
 
+    fn query_optional<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        map: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Option<T> {
+        self.connection
+            .query_row(sql, params, map)
+            .optional()
+            .ok()
+            .flatten()
+    }
+
     /// Computes a normalized hash for the provided level.
     fn normalized_hash(level: &Level) -> String {
         let mut hasher = DefaultHasher::new();
@@ -235,5 +242,138 @@ impl Database {
         let hash = hasher.finish();
         // Must convert the hash to a string first, otherwise rusqlite may throw an error.
         hash.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEVELS: &str =
+        "#####\n#@$.#\n#####\n\n######\n#@$ .#\n######\n\n#######\n#@ $ .#\n#######";
+
+    fn database() -> Database {
+        let database = Database::from_memory();
+        database.initialize();
+        database
+    }
+
+    fn level(index: usize) -> Level {
+        Level::load_nth_from_str(LEVELS, index).unwrap()
+    }
+
+    #[test]
+    fn deduplicates_imported_levels() {
+        let database = database();
+        let first = level(0);
+
+        database.import_levels(&[first.clone(), first.clone()]);
+        database.import_levels(&[level(1), level(2)]);
+
+        assert_eq!(database.min_level_id(), Some(1));
+        assert_eq!(database.max_level_id(), Some(3));
+        assert_eq!(database.get_level_id(&first), Some(1));
+
+        let fetched = database.get_level_by_id(1).unwrap();
+        assert_eq!(fetched.map().to_string(), first.map().to_string());
+        assert_eq!(database.get_level_id(&fetched), Some(1));
+    }
+
+    #[test]
+    fn keeps_best_move_and_best_push_solutions() {
+        let database = database();
+        database.import_levels(&[level(0)]);
+        let id = database.get_level_id(&level(0)).unwrap();
+
+        let solution = Actions::from_str("llllLL").unwrap();
+        database.update_solution(id, &solution);
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Move)
+                .unwrap()
+                .to_string(),
+            "llllLL"
+        );
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Push)
+                .unwrap()
+                .to_string(),
+            "llllLL"
+        );
+
+        // Fewer moves, more pushes: only the move record improves.
+        let solution = Actions::from_str("LLL").unwrap();
+        database.update_solution(id, &solution);
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Move)
+                .unwrap()
+                .to_string(),
+            "LLL"
+        );
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Push)
+                .unwrap()
+                .to_string(),
+            "llllLL"
+        );
+
+        // Fewer pushes, more moves: only the push record improves.
+        let solution = Actions::from_str("llll").unwrap();
+        database.update_solution(id, &solution);
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Move)
+                .unwrap()
+                .to_string(),
+            "LLL"
+        );
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Push)
+                .unwrap()
+                .to_string(),
+            "llll"
+        );
+
+        // Worse on both metrics: nothing changes.
+        let solution = Actions::from_str("lllllLL").unwrap();
+        database.update_solution(id, &solution);
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Move)
+                .unwrap()
+                .to_string(),
+            "LLL"
+        );
+        assert_eq!(
+            database
+                .best_solution(id, BestMetric::Push)
+                .unwrap()
+                .to_string(),
+            "llll"
+        );
+    }
+
+    #[test]
+    fn navigates_to_unsolved_levels() {
+        let database = database();
+        database.import_levels(&[level(0), level(1), level(2)]);
+        let ids: Vec<u64> = (0..3)
+            .map(|index| database.get_level_id(&level(index)).unwrap())
+            .collect();
+        assert_eq!(ids, [1, 2, 3]);
+
+        assert_eq!(database.next_unsolved_level_id(1), Some(2));
+        assert_eq!(database.previous_unsolved_level_id(3), Some(2));
+        assert_eq!(database.next_unsolved_level_id(3), None);
+        assert_eq!(database.previous_unsolved_level_id(1), None);
+
+        database.update_solution(2, &Actions::from_str("ll").unwrap());
+        assert_eq!(database.next_unsolved_level_id(1), Some(3));
+        assert_eq!(database.previous_unsolved_level_id(3), Some(1));
+        assert_eq!(database.next_unsolved_level_id(2), Some(3));
     }
 }

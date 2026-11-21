@@ -8,6 +8,7 @@ use bevy::{
 
 use crate::{
     components::*,
+    database::BestMetric,
     resources::*,
     state::*,
     systems::level::{switch_to_next_level, switch_to_previous_level},
@@ -114,14 +115,14 @@ pub fn update_hud(
         *writer.text(hud, 8) = format!(
             "{}\n",
             database
-                .best_move_solution(level_id.0)
+                .best_solution(level_id.0, BestMetric::Move)
                 .unwrap_or_default()
                 .moves()
         );
         *writer.text(hud, 10) = format!(
             "{}\n",
             database
-                .best_push_solution(level_id.0)
+                .best_solution(level_id.0, BestMetric::Push)
                 .unwrap_or_default()
                 .shifts()
         );
