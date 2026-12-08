@@ -16,16 +16,48 @@ bitflags = "2.13"
 itertools = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
-arboard = "3.7"                                             # System clipboard
+arboard = "3.7"                                                            # System clipboard
 image = { version = "0.25", default-features = false, features = ["png"] }
 toml = "1.2"
 dirs = "7.0"
 
-bevy = "0.20"
+bevy = { version = "0.20", default-features = false, features = [
+    # Runtime
+    "std",
+    "async_executor",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_state",
+    # Window and platform
+    "bevy_window",
+    "bevy_winit",
+    "multi_threaded",
+    "default_font",
+    "bevy_gilrs",
+    "x11",
+    "wayland",
+    # 2D rendering
+    "bevy_camera",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite",
+    "bevy_sprite_render",
+    # UI
+    "bevy_text",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_ui_widgets",
+    "bevy_input_focus",
+    "bevy_picking",
+    "ui_picking",
+    # Used by this crate
+    "bevy_scene",
+    "png",
+] }
 bevy_enhanced_input = "0.27"
 bevy_kira_audio = "0.27"
 benimator = "4.1"
-winit = "0.30"               # The version needs to be consistent with the one used in bevy
+winit = "0.30" # The version needs to be consistent with the one used in bevy
 
 [build-dependencies]
 fs_extra = "1.3"
